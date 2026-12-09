@@ -1,11 +1,15 @@
 """生成内置样带（纯标准库手工拼 RIFF 字节）。
 
 样带清单：
-  good.wav              正常 PCM WAV，含 fmt/LIST(INFO: IART+INAM)/JUNK/data
-  bad_magic.wav         起始魔数不是 RIFF
+  good.wav            正常 PCM WAV，含 fmt/LIST(INFO: IART+INAM)/JUNK/data
+  many_notes.wav      极短 PCM（64 帧）+ LIST/INFO 中 INAM 之后 500 条等长
+                      短备注 NOTE，用于验证改名内存不随备注条数增长、顺序保留
+  notes_overrun.wav   many_notes 同布局，但最后一条尾部 NOTE 声明长度越过
+                      LIST 数据边界（即使 INAM 已读到也必须报偏移并拒收）
+  bad_magic.wav       起始魔数不是 RIFF
   subchunk_overrun.wav  fmt 块声明长度越过 RIFF 边界（子块越界）
-  truncated.wav         RIFF 尺寸仍声明原长度，但文件尾部被截掉若干字节
-  odd_no_pad.wav        末尾奇数长度 data 块缺少填充字节（额外边界样带）
+  truncated.wav       RIFF 尺寸仍声明原长度，但文件尾部被截掉若干字节
+  odd_no_pad.wav      末尾奇数长度 data 块缺少填充字节（额外边界样带）
 """
 
 from __future__ import annotations
@@ -21,6 +25,9 @@ from wavfile import DATA_ID, FMT_ID, INFO_ID, INAM_ID, JUNK_ID, LIST_ID  # noqa:
 SAMPLE_RATE = 8000
 FRAMES = 400  # 16-bit 单声道 → 800 字节 PCM
 JUNK_SIZE = 96  # JUNK 数据区固定 96 字节，用于吸收改名差额
+MANY_NOTE_COUNT = 500
+MANY_NOTE_LEN = 12  # 每条短备注的固定文本长度（等长备注压测）
+MANY_JUNK_SIZE = 512
 
 
 def _chunk(cid: bytes, body: bytes) -> bytes:
@@ -37,9 +44,9 @@ def _info_subchunk(cid: bytes, text: bytes) -> bytes:
     return cid + len(body).to_bytes(4, "little") + body
 
 
-def _pcm_bytes() -> bytes:
+def _pcm_bytes(frames: int = FRAMES) -> bytes:
     pcm = bytearray()
-    for i in range(FRAMES):
+    for i in range(frames):
         sample = int(16000 * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE))
         pcm += sample.to_bytes(2, "little", signed=True)
     return bytes(pcm)
@@ -103,11 +110,78 @@ def build_odd_no_pad(good: bytes) -> bytes:
     return b"RIFF" + (4 + len(body)).to_bytes(4, "little") + b"WAVE" + body
 
 
+def _note_subchunk(index: int, note_len: int = MANY_NOTE_LEN) -> bytes:
+    # 等长短备注：固定宽度序号 + 填充，文本始终恰好 note_len 字节。
+    text = (b"NOTE-%05d" % index)
+    if len(text) < note_len:
+        text = text + b"." * (note_len - len(text))
+    return _info_subchunk(b"NOTE", text[:note_len])
+
+
+def build_many_notes() -> bytes:
+    """极短 PCM + 大量等长短备注（全部位于 INAM 之后的 LIST/INFO 尾部）。"""
+    fmt_body = (
+        (1).to_bytes(2, "little")          # WAVE_FORMAT_PCM
+        + (1).to_bytes(2, "little")        # 单声道
+        + SAMPLE_RATE.to_bytes(4, "little")
+        + (SAMPLE_RATE * 2).to_bytes(4, "little")
+        + (2).to_bytes(2, "little")        # 块对齐
+        + (16).to_bytes(2, "little")       # 位深
+    )
+    notes = b"".join(_note_subchunk(i) for i in range(MANY_NOTE_COUNT))
+    list_body = (
+        INFO_ID
+        + _info_subchunk(b"IART", b"ARCHIVE-OPS")
+        + _info_subchunk(INAM_ID, b"SHORT TAPE MANY NOTES")
+        + notes
+    )
+    short_pcm = _pcm_bytes(frames=64)  # 音轨极短：仅 64 帧 = 128 字节
+    body = (
+        _chunk(FMT_ID, fmt_body)
+        + _chunk(LIST_ID, list_body)
+        + _chunk(JUNK_ID, b"\x00" * MANY_JUNK_SIZE)
+        + _chunk(DATA_ID, short_pcm)
+    )
+    return b"RIFF" + (4 + len(body)).to_bytes(4, "little") + b"WAVE" + body
+
+
+def build_notes_overrun(many: bytes) -> bytes:
+    """把最后一条尾部 NOTE 子块的声明长度改到越过 LIST 数据边界。
+
+    INAM 位于所有备注之前、可被正常读到；但完整校验必须继续走到尾部备注
+    并在 LIST 边界报出偏移。注意备注文本本身也以 "NOTE" 开头，所以必须
+    按子块头（4cc + u32 size）遍历定位，不能直接 rfind(b"NOTE")。
+    """
+    list_pos = many.find(LIST_ID)
+    list_size = int.from_bytes(many[list_pos + 4:list_pos + 8], "little")
+    list_data_end = list_pos + 8 + list_size
+    pos = list_pos + 8 + 4  # 跳过 LIST 头与 "INFO" 表单类型
+    last_note_size_off = -1
+    while pos + 8 <= list_data_end:
+        sub_id = many[pos:pos + 4]
+        sub_size = int.from_bytes(many[pos + 4:pos + 8], "little")
+        if sub_id == b"NOTE":
+            last_note_size_off = pos + 4
+        pos += 8 + sub_size + (sub_size & 1)
+    if last_note_size_off < 0:
+        raise RuntimeError("many_notes 中未找到 NOTE 子块")
+    note_data_start = last_note_size_off + 4
+    declared = (list_data_end - note_data_start) + 4096
+    return (
+        many[:last_note_size_off]
+        + declared.to_bytes(4, "little")
+        + many[last_note_size_off + 4:]
+    )
+
+
 def main(target_dir: str) -> None:
     os.makedirs(target_dir, exist_ok=True)
     good = build_good()
+    many_notes = build_many_notes()
     builders = {
         "good.wav": lambda: good,
+        "many_notes.wav": lambda: many_notes,
+        "notes_overrun.wav": lambda: build_notes_overrun(many_notes),
         "bad_magic.wav": lambda: build_bad_magic(good),
         "subchunk_overrun.wav": lambda: build_subchunk_overrun(good),
         "truncated.wav": lambda: build_truncated(good),

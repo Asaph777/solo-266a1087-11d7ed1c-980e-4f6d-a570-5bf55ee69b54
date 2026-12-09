@@ -27,7 +27,13 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
-from wavfile import WavError, parse_wav, rename_wav
+from wavfile import (
+    WavError,
+    plan_rename,
+    scan_stream,
+    verify_rename,
+    write_rename,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("WAV_DATA_DIR", os.path.join(BASE_DIR, "data"))
@@ -41,6 +47,8 @@ ALLOWED_SUFFIX = ".wav"
 TMP_PREFIX = ".rename-tmp-"
 SAMPLES = [
     "good.wav",
+    "many_notes.wav",
+    "notes_overrun.wav",
     "bad_magic.wav",
     "subchunk_overrun.wav",
     "truncated.wav",
@@ -118,23 +126,55 @@ def _init_storage() -> None:
                 shutil.copyfile(src, dst)
 
 
-def _atomic_write(dest_path: str, payload: bytes, crash_before_replace: bool) -> None:
-    """临时文件写满并 fsync 后原子替换；可在替换前强制退出模拟崩溃。"""
+def _stream_rename_to_dest(
+    src_fh, dest_path: str, new_name: str, crash_before_replace: bool
+) -> int:
+    """流式改名并原子落库，返回成品字节数。
+
+    内存：扫描只看块头/INAM，改写以 64KiB 定长缓冲逐块拷贝，备注条数再大
+    也不会把备注内容或整份文件堆进 Python 内存。
+    磁盘：除 Werkzeug 上传暂存外，本函数只在运行库同目录创建**一个**临时
+    文件，其写入字节数最终等于一份成品大小；任何失败都删除临时文件，
+    ``dest_path``（库内原文件）在 ``os.replace`` 前绝不被改动。
+    """
+    # 第一遍完整校验 + 布局/预留核算：失败时还没有创建任何临时文件。
+    layout = scan_stream(src_fh)
+    plan = plan_rename(layout, new_name)
+
     fd, tmp_path = tempfile.mkstemp(prefix=TMP_PREFIX, dir=LIBRARY_DIR)
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        # 此刻新元数据已完整落盘，但原文件仍以原名字存在。
+        try:
+            os.fchmod(fd, 0o644)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as out_fh:
+            write_rename(src_fh, out_fh, layout, plan)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+
+        # 写盘后回读自检（结构、总长、PCM 起点/字节、固定区间逐字节一致）。
+        with open(tmp_path, "rb") as check_fh:
+            verify_rename(
+                src_fh, check_fh, layout, plan, expect_name=new_name
+            )
+
+        # 此刻新元数据已完整落盘并自检通过，但原文件名仍指向旧文件。
         if crash_before_replace:
-            app.logger.warning("模拟强退：临时文件 %s 已写盘，尚未替换原文件", tmp_path)
+            app.logger.warning(
+                "模拟强退：临时文件 %s 已写盘并自检通过，尚未替换原文件",
+                tmp_path,
+            )
             os._exit(2)
+
         os.replace(tmp_path, dest_path)
         _fsync_dir(LIBRARY_DIR)
+        return plan.output_size
     except BaseException:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
         raise
 
 
@@ -144,12 +184,13 @@ def _library_entry(name: str) -> dict | None:
         return None
     entry = {"name": name, "size": os.path.getsize(path), "ok": False, "error": ""}
     try:
+        # 流式探测：即使库里是“短音轨 + 海量短备注”的文件，首页列表的
+        # 内存占用也只与块头数量的地标有关，不整文件读入。
         with open(path, "rb") as fh:
-            buf = fh.read()
-        info = parse_wav(buf)
+            layout = scan_stream(fh)
         entry["ok"] = True
-        entry["title"] = info.inam_text
-        entry["data_offset"] = info.chunks[info.data_index].start
+        entry["title"] = layout.inam_text
+        entry["data_offset"] = layout.data_start
     except WavError as exc:
         entry["error"] = str(exc)
     except OSError as exc:
@@ -195,6 +236,8 @@ def rename():
     source = request.form.get("source", "upload")
     crash = request.form.get("crash_before_replace") == "1"
 
+    src_fh = None
+    src_owned = False
     try:
         if not new_name:
             raise WavError("节目名不能为空")
@@ -212,9 +255,9 @@ def rename():
             src_path = os.path.join(LIBRARY_DIR, sample)
             if not os.path.exists(src_path):
                 raise WavError(f"内置样带 {sample} 尚未就绪")
-            with open(src_path, "rb") as fh:
-                buf = fh.read()
             dest_path = src_path  # 样带副本在运行库中原地改名
+            src_fh = open(src_path, "rb")
+            src_owned = True
         else:
             upload = request.files.get("wav_file")
             if upload is None or upload.filename == "":
@@ -222,23 +265,26 @@ def rename():
             filename = secure_filename(upload.filename)
             if not filename.lower().endswith(ALLOWED_SUFFIX):
                 raise WavError("只接受 .wav 文件")
-            buf = upload.read()
-            if not buf:
-                raise WavError("上传文件为空")
             dest_path = _unique_library_path(filename)
+            # 直接复用 Werkzeug 的上传暂存流（超过 500KiB 自动落盘），
+            # 绝不 upload.read() 把整份 WAV 拉进服务堆内存。
+            src_fh = upload.stream
+            src_fh.seek(0, os.SEEK_END)
+            upload_size = src_fh.tell()
+            src_fh.seek(0)
+            if upload_size == 0:
+                raise WavError("上传文件为空")
 
-        # 先在内存完成全部解析与改写；任何 WavError 都在写盘前抛出，原件保留
-        payload = rename_wav(buf, new_name)
+        # 流式扫描 + 预留核算 + 流式改写 + 回读自检 + 原子替换；
+        # 任何 WavError 都在原文件被替换前抛出，原件保留。
+        written = _stream_rename_to_dest(src_fh, dest_path, new_name, crash)
 
-        # 原子写盘（计入临时文件写入字节数）
-        _atomic_write(dest_path, payload, crash_before_replace=crash)
-
-        _state["total_bytes_written"] += len(payload)
+        _state["total_bytes_written"] += written
         _state["rename_count"] += 1
         _save_state()
 
         flash(
-            f"改名成功：{os.path.basename(dest_path)}，写入 {len(payload)} 字节"
+            f"改名成功：{os.path.basename(dest_path)}，写入 {written} 字节"
             f"（临时文件与最终文件同字节数）。新节目名：{new_name}",
             "ok",
         )
@@ -247,6 +293,13 @@ def rename():
     except WavError as exc:
         flash(f"已拒收，原件保留未改动：{exc}", "error")
         return redirect(url_for("index") + "#result")
+
+    finally:
+        if src_owned and src_fh is not None:
+            try:
+                src_fh.close()
+            except OSError:
+                pass
 
 
 @app.route("/download/<path:filename>")
