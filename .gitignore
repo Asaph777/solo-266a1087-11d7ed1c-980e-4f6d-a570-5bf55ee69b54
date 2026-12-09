@@ -1,0 +1,5 @@
+.venv/
+tmp_e2e_data/
+__pycache__/
+*.pyc
+app/data/

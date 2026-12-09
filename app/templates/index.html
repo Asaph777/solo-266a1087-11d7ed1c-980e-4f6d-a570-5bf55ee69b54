@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCM WAV 节目改名室</title>
+  <style>
+    body { font-family: "Noto Sans CJK SC", "PingFang SC", sans-serif; margin: 0; background: #f4f1ea; color: #2b2620; }
+    header { background: #3a2f24; color: #f4f1ea; padding: 18px 28px; }
+    header h1 { margin: 0 0 6px; font-size: 22px; }
+    header p { margin: 0; font-size: 13px; color: #c9bda8; }
+    main { max-width: 980px; margin: 24px auto; padding: 0 16px; display: grid; gap: 20px; }
+    .card { background: #fff; border: 1px solid #d8cfbd; border-radius: 8px; padding: 20px; }
+    .card h2 { margin: 0 0 14px; font-size: 17px; }
+    label { display: block; font-weight: 600; margin: 12px 0 6px; font-size: 14px; }
+    input[type=text], select, input[type=file] { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #b8ac96; border-radius: 6px; font-size: 14px; }
+    button { margin-top: 18px; background: #7a5a34; color: #fff; border: 0; border-radius: 6px; padding: 11px 22px; font-size: 15px; cursor: pointer; }
+    button:hover { background: #624727; }
+    .hint { font-size: 12px; color: #7a7061; margin-top: 6px; }
+    .stats { display: flex; gap: 28px; flex-wrap: wrap; }
+    .stat b { display: block; font-size: 24px; color: #7a5a34; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e6ddcb; word-break: break-all; }
+    th { background: #f4f1ea; }
+    .ok { color: #1f6b3a; }
+    .bad { color: #9c2a20; }
+    .flash { padding: 12px 16px; border-radius: 6px; margin-bottom: 12px; font-size: 14px; }
+    .flash.ok { background: #e4f2e8; border: 1px solid #9cc9a8; }
+    .flash.error { background: #f8e5e2; border: 1px solid #d59a90; }
+    a.dl { color: #7a5a34; font-weight: 600; text-decoration: none; }
+    a.dl:hover { text-decoration: underline; }
+    .checkline { margin-top: 16px; font-size: 13px; }
+    .checkline label { display: inline; font-weight: 400; }
+    .warn { color: #9c2a20; }
+    code { background: #f0ebdf; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>PCM WAV 节目改名室</h1>
+  <p>手工 RIFF 块读写 · 只改 LIST/INFO 的 INAM 与紧随其后的 JUNK · LIST+JUNK 跨度固定 · PCM 起点不移动 · 损坏文件保留原件并报字节偏移</p>
+</header>
+<main>
+  <div id="result">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
+  </div>
+
+  <section class="card">
+    <h2>改名累计统计（含写盘临时文件，状态持久化在数据卷）</h2>
+    <div class="stats">
+      <div class="stat"><b>{{ state.total_bytes_written }}</b><span>累计写入字节数（含临时文件）</span></div>
+      <div class="stat"><b>{{ state.rename_count }}</b><span>成功改名次数</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>一次处理一份 PCM WAV</h2>
+    <form action="{{ url_for('rename') }}" method="post" enctype="multipart/form-data">
+      <label>来源 A：上传 WAV 文件（上限 {{ max_upload }} 字节）</label>
+      <input type="file" name="wav_file" accept=".wav,audio/wav">
+
+      <label>来源 B：选择内置样带（选中后优先于上传）</label>
+      <select name="sample" id="sample_select"
+              onchange="document.getElementById('source_field').value = this.value ? 'sample' : 'upload';">
+        <option value="">— 不使用样带，使用上面的上传 —</option>
+        {% for s in samples %}<option value="{{ s }}">{{ s }}{% endfor %}</option>
+      </select>
+      <input type="hidden" name="source" id="source_field" value="upload">
+
+      <label>新节目名（ASCII，写入 LIST/INFO 的 INAM）</label>
+      <input type="text" name="program_name" maxlength="200" placeholder="例如 NIGHTLY NEWS 1976-11-04" required>
+      <div class="hint">非 ASCII 字符会被拒收；新名字过长、JUNK 预留不足时原件保留。</div>
+
+      <div class="checkline">
+        <input type="checkbox" name="crash_before_replace" value="1" id="crash">
+        <label for="crash" class="warn">故障演练：临时文件写盘后、替换原文件前强制退出进程（重启后应只能下载完整的改名前文件）</label>
+      </div>
+
+      <button type="submit">校验并改名</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>运行库文件（下载仅提供完整文件，临时文件不出现在列表中）</h2>
+    <table>
+      <thead>
+        <tr><th>文件名</th><th>大小(字节)</th><th>当前 INAM / 校验结果</th><th>PCM 起点偏移</th><th>下载</th></tr>
+      </thead>
+      <tbody>
+      {% for e in entries %}
+        <tr>
+          <td>{{ e.name }}</td>
+          <td>{{ e.size }}</td>
+          {% if e.ok %}
+            <td class="ok">合法 · INAM={{ e.title }}</td>
+            <td>{{ e.data_offset }}</td>
+          {% else %}
+            <td class="bad">{{ e.error }}</td>
+            <td>—</td>
+          {% endif %}
+          <td><a class="dl" href="{{ url_for('download', filename=e.name) }}">下载</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5">库中暂无文件。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</main>
+</body>
+</html>

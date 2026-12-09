@@ -1,0 +1,24 @@
+services:
+  wav-rename:
+    build: .
+    image: wav-rename:latest
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      WAV_DATA_DIR: "/data"
+      WAV_SAMPLE_SOURCE: "/app/samples"
+      WAV_MAX_UPLOAD: "16777216"
+      WAV_SECRET_KEY: "change-me-in-production"
+    volumes:
+      - wav_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  wav_data:
